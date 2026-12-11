@@ -1,173 +1,235 @@
 
 import streamlit as st
 import pandas as pd
-import joblib
 import os
+import re
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
 
 # ==========================================
-# KONFIGURASI APLIKASI
+# 1. KONFIGURASI APLIKASI
 # ==========================================
 
 st.set_page_config(
     page_title="Chatbot Akademik UIN Raden Intan Lampung",
-    page_icon="logo_uin.png",
+    page_icon="🎓",
     layout="centered"
 )
 
+
 # ==========================================
-# MEMUAT LOGO
+# 2. MEMUAT LOGO
 # ==========================================
 
 if os.path.exists("logo_uin.png"):
-    st.image("logo_uin.png", width=115)
-
-# ==========================================
-# MEMUAT MODEL CHATBOT
-# ==========================================
-
-@st.cache_resource
-def load_model():
-    return joblib.load("model_chatbot.pkl")
+    st.image("logo_uin.png", width=110)
 
 
 # ==========================================
-# MEMUAT KNOWLEDGE BASE
+# 3. MEMUAT KNOWLEDGE BASE
 # ==========================================
 
 @st.cache_data
 def load_knowledge_base():
+
     data = pd.read_csv("knowledge_base_chatbot_uin_fst.csv")
 
     data.columns = data.columns.str.strip()
 
-    data["intent"] = data["intent"].astype(str).str.strip()
+    data["intent"] = data["intent"].fillna("").astype(str).str.strip()
+
+    data["answer"] = data["answer"].fillna("").astype(str).str.strip()
+
+    if "source_url" not in data.columns:
+        data["source_url"] = ""
+
+    if "keywords" not in data.columns:
+        data["keywords"] = ""
+
+    # Baris fallback tidak digunakan sebagai dokumen pencarian
+    data = data[
+        (data["intent"].str.upper() != "FALLBACK") &
+        (data["answer"] != "")
+    ].reset_index(drop=True)
 
     return data
 
 
 # ==========================================
-# INISIALISASI MODEL DAN DATA
+# 4. NORMALISASI TEKS
+# ==========================================
+
+def normalize_text(text):
+
+    text = str(text).lower()
+
+    text = re.sub(r"[^a-zA-Z0-9\s]", " ", text)
+
+    text = re.sub(r"\s+", " ", text)
+
+    return text.strip()
+
+
+# ==========================================
+# 5. MEMBANGUN MESIN PENCARIAN
+# ==========================================
+
+@st.cache_resource
+def build_search_engine(documents):
+
+    # Pencarian berdasarkan kata dan rangkaian kata
+    word_vectorizer = TfidfVectorizer(
+        analyzer="word",
+        ngram_range=(1, 2),
+        sublinear_tf=True,
+        max_features=10000
+    )
+
+    # Pencarian berdasarkan potongan karakter
+    char_vectorizer = TfidfVectorizer(
+        analyzer="char_wb",
+        ngram_range=(3, 5),
+        sublinear_tf=True,
+        max_features=15000
+    )
+
+    word_matrix = word_vectorizer.fit_transform(documents)
+
+    char_matrix = char_vectorizer.fit_transform(documents)
+
+    return (
+        word_vectorizer,
+        char_vectorizer,
+        word_matrix,
+        char_matrix
+    )
+
+
+# ==========================================
+# 6. MEMUAT DATA DAN MESIN PENCARIAN
 # ==========================================
 
 try:
-    model = load_model()
+
     kb = load_knowledge_base()
 
+    if kb.empty:
+        st.error("Knowledge base belum memiliki informasi.")
+        st.stop()
+
+    documents = []
+
+    for _, row in kb.iterrows():
+
+        document = (
+            str(row["intent"]) + " " +
+            str(row["answer"]) + " " +
+            str(row["keywords"])
+        )
+
+        documents.append(normalize_text(document))
+
+    word_vectorizer, char_vectorizer, word_matrix, char_matrix = (
+        build_search_engine(tuple(documents))
+    )
+
 except Exception as e:
-    st.error("Terjadi kesalahan saat memuat model atau dataset.")
+
+    st.error("Terjadi kesalahan saat memuat knowledge base.")
+
     st.code(str(e))
+
     st.stop()
 
 
 # ==========================================
-# TAMPILAN UTAMA
+# 7. FUNGSI PENCARIAN INFORMASI
+# ==========================================
+
+def search_information(question, top_k=3):
+
+    question = normalize_text(question)
+
+    if not question:
+        return pd.DataFrame()
+
+    query_word = word_vectorizer.transform([question])
+
+    query_char = char_vectorizer.transform([question])
+
+    word_scores = cosine_similarity(
+        query_word,
+        word_matrix
+    )[0]
+
+    char_scores = cosine_similarity(
+        query_char,
+        char_matrix
+    )[0]
+
+    # Gabungkan dua jenis kemiripan
+    scores = (
+        0.65 * word_scores +
+        0.35 * char_scores
+    )
+
+    results = kb.copy()
+
+    results["similarity"] = scores
+
+    results = results.sort_values(
+        by="similarity",
+        ascending=False
+    )
+
+    # Ambang awal, perlu diuji menggunakan pertanyaan nyata
+    results = results[
+        results["similarity"] >= 0.10
+    ]
+
+    return results.head(top_k)
+
+
+# ==========================================
+# 8. TAMPILAN UTAMA
 # ==========================================
 
 st.title("Chatbot Akademik UIN Raden Intan Lampung")
 
 st.write(
-    "Selamat datang di Chatbot Akademik UIN Raden Intan Lampung. "
-    "Silakan tanyakan informasi seputar layanan akademik "
-    "universitas dan Fakultas Sains dan Teknologi (FST)."
+    """
+    Selamat datang di Chatbot Akademik UIN Raden Intan Lampung.
+
+    Silakan tanyakan informasi mengenai layanan akademik
+    universitas dan Fakultas Sains dan Teknologi (FST).
+    """
 )
 
 st.divider()
 
 
 # ==========================================
-# PENGENALAN KATA KUNCI
-# ==========================================
-
-keyword_intents = {
-    "KHS": [
-        "khs",
-        "kartu hasil studi",
-        "melihat nilai",
-        "cek nilai",
-        "lihat nilai",
-        "hasil studi"
-    ],
-
-    "KRS": [
-        "krs",
-        "kartu rencana studi",
-        "mengisi krs",
-        "isi krs",
-        "pengisian krs"
-    ],
-
-    "PERUBAHAN_KRS": [
-        "perubahan krs",
-        "mengubah krs",
-        "ubah krs",
-        "mengganti krs"
-    ],
-
-    "UKT": [
-        "ukt",
-        "uang kuliah tunggal",
-        "pembayaran kuliah",
-        "biaya kuliah"
-    ],
-
-    "MAGANG": [
-        "magang",
-        "kerja praktik",
-        "kerja praktek",
-        "praktik kerja"
-    ],
-
-    "CUTI": [
-        "cuti kuliah",
-        "cuti mahasiswa",
-        "izin cuti",
-        "berhenti kuliah sementara"
-    ]
-}
-
-
-def detect_keyword(question):
-
-    text = question.lower().strip()
-
-    # Prioritaskan kategori yang lebih spesifik
-    priority = [
-        "PERUBAHAN_KRS",
-        "KHS",
-        "KRS",
-        "UKT",
-        "MAGANG",
-        "CUTI"
-    ]
-
-    available_intents = kb["intent"].unique()
-
-    for intent in priority:
-
-        if intent not in available_intents:
-            continue
-
-        for keyword in keyword_intents[intent]:
-
-            if keyword in text:
-                return intent
-
-    return None
-
-
-# ==========================================
-# PROSES PERTANYAAN
+# 9. FORM PERTANYAAN
 # ==========================================
 
 with st.form("form_pertanyaan"):
 
     question = st.text_input(
         "Masukkan pertanyaan Anda:",
-        placeholder="Contoh: Bagaimana cara melihat nilai KHS?"
+        placeholder="Contoh: Apa saja layanan akademik yang tersedia?"
     )
 
-    submitted = st.form_submit_button("Kirim")
+    submitted = st.form_submit_button(
+        "Kirim",
+        use_container_width=True
+    )
 
+
+# ==========================================
+# 10. PROSES PENCARIAN DAN JAWABAN
+# ==========================================
 
 if submitted:
 
@@ -177,72 +239,22 @@ if submitted:
 
     else:
 
-        predicted_intent = None
-        confidence = 0
+        st.subheader("Jawaban Chatbot")
 
-        # Pertama, periksa kata kunci
-        keyword_result = detect_keyword(question)
+        results = search_information(question, top_k=3)
 
-        if keyword_result is not None:
+        if not results.empty:
 
-            predicted_intent = keyword_result
-            confidence = 1.0
+            # Tampilkan informasi yang relevan
+            for index, row in results.iterrows():
 
-        else:
+                st.markdown(
+                    f"### {row['intent'].replace('_', ' ').title()}"
+                )
 
-            # Jika tidak ditemukan, gunakan model machine learning
-            try:
+                st.write(row["answer"])
 
-                probabilities = model.predict_proba([question])[0]
-
-                predicted_index = probabilities.argmax()
-
-                confidence = float(probabilities[predicted_index])
-
-                predicted_intent = model.classes_[predicted_index]
-
-            except Exception as e:
-
-                st.error("Model gagal memproses pertanyaan.")
-                st.code(str(e))
-                st.stop()
-
-        # Batas confidence
-        batas_confidence = 0.15
-
-        st.subheader("Jawaban")
-
-        if confidence < batas_confidence:
-
-            st.info(
-                "Maaf, saya belum dapat mengenali maksud pertanyaan Anda "
-                "dengan cukup tepat."
-            )
-
-            st.write(
-                "Silakan gunakan kalimat yang lebih spesifik "
-                "atau sebutkan layanan akademik yang ingin ditanyakan."
-            )
-
-            st.markdown("**Contoh pertanyaan:**")
-
-            st.write("- Bagaimana cara mengisi KRS?")
-            st.write("- Bagaimana cara melihat nilai KHS?")
-            st.write("- Bagaimana prosedur pembayaran UKT?")
-            st.write("- Bagaimana prosedur cuti kuliah?")
-            st.write("- Bagaimana informasi mengenai magang?")
-
-        else:
-
-            result = kb[kb["intent"] == predicted_intent]
-
-            if not result.empty:
-
-                answer = result.iloc[0]["answer"]
-
-                source = result.iloc[0]["source_url"]
-
-                st.success(answer)
+                source = row["source_url"]
 
                 if pd.notna(source) and str(source).strip():
 
@@ -250,16 +262,43 @@ if submitted:
                         f"**Sumber informasi:** [Buka sumber]({source})"
                     )
 
-            else:
+                st.divider()
 
-                st.info(
-                    "Maaf, informasi tersebut belum tersedia "
-                    "dalam basis pengetahuan chatbot."
-                )
+        else:
+
+            st.info(
+                """
+                Maaf, informasi tersebut belum ditemukan
+                dalam basis pengetahuan chatbot.
+                """
+            )
+
+            st.write(
+                """
+                Silakan tanyakan informasi lain seputar layanan
+                akademik UIN Raden Intan Lampung atau hubungi
+                bagian akademik Fakultas Sains dan Teknologi.
+                """
+            )
 
 
 # ==========================================
-# INFORMASI APLIKASI
+# 11. CONTOH PERTANYAAN
+# ==========================================
+
+with st.expander("Contoh pertanyaan yang dapat diajukan"):
+
+    st.write("- Bagaimana cara mengisi KRS?")
+    st.write("- Bagaimana cara melihat hasil studi?")
+    st.write("- Bagaimana prosedur pembayaran UKT?")
+    st.write("- Apa saja layanan administrasi akademik FST?")
+    st.write("- Bagaimana prosedur pengajuan cuti kuliah?")
+    st.write("- Bagaimana cara mengurus surat izin magang?")
+    st.write("- Di mana mendapatkan informasi beasiswa?")
+
+
+# ==========================================
+# 12. FOOTER
 # ==========================================
 
 st.divider()
