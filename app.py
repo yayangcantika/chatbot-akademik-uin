@@ -1,15 +1,13 @@
 
 import streamlit as st
 import pandas as pd
+import joblib
 import os
 import re
-
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
-
+import unicodedata
 
 # ==========================================
-# 1. KONFIGURASI APLIKASI
+# KONFIGURASI APLIKASI
 # ==========================================
 
 st.set_page_config(
@@ -18,292 +16,233 @@ st.set_page_config(
     layout="centered"
 )
 
-
 # ==========================================
-# 2. MEMUAT LOGO
+# MEMUAT LOGO UIN
 # ==========================================
 
 if os.path.exists("logo_uin.png"):
     st.image("logo_uin.png", width=110)
 
+# ==========================================
+# MEMUAT MODEL
+# ==========================================
+
+@st.cache_resource
+def load_model():
+    return joblib.load("model_chatbot.pkl")
+
 
 # ==========================================
-# 3. MEMUAT KNOWLEDGE BASE
+# MEMUAT KNOWLEDGE BASE
 # ==========================================
 
 @st.cache_data
 def load_knowledge_base():
-
     data = pd.read_csv("knowledge_base_chatbot_uin_fst.csv")
 
     data.columns = data.columns.str.strip()
 
-    data["intent"] = data["intent"].fillna("").astype(str).str.strip()
+    data["intent"] = (
+        data["intent"].astype(str).str.strip().str.upper()
+    )
 
-    data["answer"] = data["answer"].fillna("").astype(str).str.strip()
-
-    if "source_url" not in data.columns:
-        data["source_url"] = ""
-
-    if "keywords" not in data.columns:
-        data["keywords"] = ""
-
-    # Baris fallback tidak digunakan sebagai dokumen pencarian
-    data = data[
-        (data["intent"].str.upper() != "FALLBACK") &
-        (data["answer"] != "")
-    ].reset_index(drop=True)
+    data["answer"] = data["answer"].fillna("")
 
     return data
 
 
-# ==========================================
-# 4. NORMALISASI TEKS
-# ==========================================
-
-def normalize_text(text):
-
-    text = str(text).lower()
-
-    text = re.sub(r"[^a-zA-Z0-9\s]", " ", text)
-
-    text = re.sub(r"\s+", " ", text)
-
-    return text.strip()
-
-
-# ==========================================
-# 5. MEMBANGUN MESIN PENCARIAN
-# ==========================================
-
-@st.cache_resource
-def build_search_engine(documents):
-
-    # Pencarian berdasarkan kata dan rangkaian kata
-    word_vectorizer = TfidfVectorizer(
-        analyzer="word",
-        ngram_range=(1, 2),
-        sublinear_tf=True,
-        max_features=10000
-    )
-
-    # Pencarian berdasarkan potongan karakter
-    char_vectorizer = TfidfVectorizer(
-        analyzer="char_wb",
-        ngram_range=(3, 5),
-        sublinear_tf=True,
-        max_features=15000
-    )
-
-    word_matrix = word_vectorizer.fit_transform(documents)
-
-    char_matrix = char_vectorizer.fit_transform(documents)
-
-    return (
-        word_vectorizer,
-        char_vectorizer,
-        word_matrix,
-        char_matrix
-    )
-
-
-# ==========================================
-# 6. MEMUAT DATA DAN MESIN PENCARIAN
-# ==========================================
-
 try:
-
+    model = load_model()
     kb = load_knowledge_base()
 
-    if kb.empty:
-        st.error("Knowledge base belum memiliki informasi.")
-        st.stop()
-
-    documents = []
-
-    for _, row in kb.iterrows():
-
-        document = (
-            str(row["intent"]) + " " +
-            str(row["answer"]) + " " +
-            str(row["keywords"])
-        )
-
-        documents.append(normalize_text(document))
-
-    word_vectorizer, char_vectorizer, word_matrix, char_matrix = (
-        build_search_engine(tuple(documents))
-    )
-
 except Exception as e:
-
-    st.error("Terjadi kesalahan saat memuat knowledge base.")
-
+    st.error("Terjadi kesalahan saat memuat aplikasi.")
     st.code(str(e))
-
     st.stop()
 
 
 # ==========================================
-# 7. FUNGSI PENCARIAN INFORMASI
+# NORMALISASI PERTANYAAN
 # ==========================================
 
-def search_information(question, top_k=3):
+def normalize_text(text):
+    text = str(text).lower().strip()
 
-    question = normalize_text(question)
+    text = unicodedata.normalize("NFKC", text)
 
-    if not question:
-        return pd.DataFrame()
+    text = re.sub(r'[^a-z0-9\s]', ' ', text)
 
-    query_word = word_vectorizer.transform([question])
+    text = re.sub(r'\s+', ' ', text)
 
-    query_char = char_vectorizer.transform([question])
+    return text
 
-    word_scores = cosine_similarity(
-        query_word,
-        word_matrix
-    )[0]
 
-    char_scores = cosine_similarity(
-        query_char,
-        char_matrix
-    )[0]
+# ==========================================
+# KAMUS KATA KUNCI
+# ==========================================
 
-    # Gabungkan dua jenis kemiripan
-    scores = (
-        0.65 * word_scores +
-        0.35 * char_scores
-    )
+keyword_intents = {
 
-    results = kb.copy()
+    "SALAM": [
+        "halo", "hai", "assalamualaikum",
+        "selamat pagi", "selamat siang",
+        "selamat sore", "selamat malam",
+        "apa kabar"
+    ],
 
-    results["similarity"] = scores
+    "KRS": [
+        "krs", "kartu rencana studi",
+        "isi krs", "mengisi krs",
+        "pengisian krs", "ambil mata kuliah",
+        "memilih mata kuliah", "rencana studi",
+        "kontrak mata kuliah"
+    ],
 
-    results = results.sort_values(
-        by="similarity",
-        ascending=False
-    )
+    "KHS": [
+        "khs", "kartu hasil studi",
+        "hasil studi", "melihat nilai",
+        "cek nilai", "nilai semester",
+        "nilai kuliah", "transkrip nilai"
+    ],
 
-    # Ambang awal, perlu diuji menggunakan pertanyaan nyata
-    results = results[
-        results["similarity"] >= 0.10
+    "PERUBAHAN_KRS": [
+        "perubahan krs", "ubah krs",
+        "mengubah krs", "ganti krs",
+        "mengganti krs", "revisi krs",
+        "hapus mata kuliah", "tambah mata kuliah"
+    ],
+
+    "UKT": [
+        "ukt", "uang kuliah tunggal",
+        "pembayaran kuliah", "biaya kuliah",
+        "bayar kuliah", "tagihan kuliah",
+        "cicilan kuliah", "keringanan ukt",
+        "penurunan ukt"
+    ],
+
+    "CUTI_KULIAH": [
+        "cuti", "cuti kuliah",
+        "cuti mahasiswa", "izin cuti",
+        "berhenti kuliah sementara",
+        "mengajukan cuti"
+    ],
+
+    "AKTIF_KEMBALI": [
+        "aktif kembali", "mengaktifkan kembali",
+        "kembali kuliah", "habis cuti",
+        "setelah cuti", "registrasi ulang setelah cuti"
+    ],
+
+    "KALENDER_AKADEMIK": [
+        "kalender akademik", "jadwal akademik",
+        "jadwal kuliah", "tanggal perkuliahan",
+        "awal semester", "akhir semester",
+        "jadwal ujian", "jadwal semester"
+    ],
+
+    "BEASISWA": [
+        "beasiswa", "informasi beasiswa",
+        "pendaftaran beasiswa", "syarat beasiswa",
+        "bantuan pendidikan", "beasiswa kuliah",
+        "beasiswa mahasiswa"
+    ],
+
+    "PROFIL_FST": [
+        "profil fst", "fakultas sains dan teknologi",
+        "fakultas fst", "tentang fst",
+        "jurusan fst", "program studi fst",
+        "prodi fst"
+    ],
+
+    "LAYANAN_AKADEMIK_FST": [
+        "layanan akademik", "pelayanan akademik",
+        "administrasi akademik", "layanan fakultas",
+        "pelayanan mahasiswa", "informasi akademik",
+        "bagian akademik", "admin akademik"
+    ],
+
+    "SUKET_MASIH_KULIAH": [
+        "surat masih kuliah", "surat aktif kuliah",
+        "surat keterangan mahasiswa",
+        "surat keterangan masih kuliah",
+        "bukti masih kuliah"
+    ],
+
+    "FORM_CUTI_FST": [
+        "form cuti", "formulir cuti",
+        "formulir permohonan cuti",
+        "download form cuti"
+    ],
+
+    "FORM_AKTIF_KEMBALI_FST": [
+        "form aktif kembali", "formulir aktif kembali",
+        "formulir sk aktif kembali"
+    ],
+
+    "SURAT_IZIN_MAGANG": [
+        "surat magang", "izin magang",
+        "surat izin magang", "kerja praktik",
+        "kerja praktek", "surat kerja praktik"
+    ],
+
+    "SURAT_RISET": [
+        "surat riset", "surat penelitian",
+        "izin penelitian", "surat izin penelitian",
+        "permohonan riset"
+    ],
+
+    "SURAT_PRA_RISET": [
+        "pra riset", "pra penelitian",
+        "surat pra riset", "surat prariset"
+    ],
+
+    "FORM_NILAI_PPI": [
+        "form nilai ppi", "nilai ppi",
+        "formulir nilai ppi"
+    ],
+
+    "SURAT_KETERANGAN_LULUS": [
+        "surat keterangan lulus", "suket lulus",
+        "bukti kelulusan", "surat lulus"
+    ],
+
+    "FORM_BEASISWA_FST": [
+        "form beasiswa", "formulir beasiswa",
+        "form pengajuan beasiswa"
+    ],
+
+    "SURAT_BEBAS_PERPUS_FST": [
+        "bebas perpustakaan fakultas",
+        "surat bebas perpus fakultas",
+        "bebas perpus fst"
+    ],
+
+    "SURAT_BEBAS_PERPUS_PUSAT": [
+        "bebas perpustakaan pusat",
+        "surat bebas perpus pusat"
+    ],
+
+    "FORM_BEAS_UKT": [
+        "form bebas ukt", "formulir bebas ukt"
     ]
-
-    return results.head(top_k)
-
-
-# ==========================================
-# 8. TAMPILAN UTAMA
-# ==========================================
-
-st.title("Chatbot Akademik UIN Raden Intan Lampung")
-
-st.write(
-    """
-    Selamat datang di Chatbot Akademik UIN Raden Intan Lampung.
-
-    Silakan tanyakan informasi mengenai layanan akademik
-    universitas dan Fakultas Sains dan Teknologi (FST).
-    """
-)
-
-st.divider()
+}
 
 
 # ==========================================
-# 9. FORM PERTANYAAN
+# DETEKSI INTENT BERDASARKAN KATA KUNCI
 # ==========================================
 
-with st.form("form_pertanyaan"):
+def detect_keyword(question):
 
-    question = st.text_input(
-        "Masukkan pertanyaan Anda:",
-        placeholder="Contoh: Apa saja layanan akademik yang tersedia?"
-    )
+    text = normalize_text(question)
 
-    submitted = st.form_submit_button(
-        "Kirim",
-        use_container_width=True
-    )
+    available_intents = set(kb["intent"].unique())
 
-
-# ==========================================
-# 10. PROSES PENCARIAN DAN JAWABAN
-# ==========================================
-
-if submitted:
-
-    if not question.strip():
-
-        st.warning("Silakan masukkan pertanyaan terlebih dahulu.")
-
-    else:
-
-        st.subheader("Jawaban Chatbot")
-
-        results = search_information(question, top_k=3)
-
-        if not results.empty:
-
-            # Tampilkan informasi yang relevan
-            for index, row in results.iterrows():
-
-                st.markdown(
-                    f"### {row['intent'].replace('_', ' ').title()}"
-                )
-
-                st.write(row["answer"])
-
-                source = row["source_url"]
-
-                if pd.notna(source) and str(source).strip():
-
-                    st.markdown(
-                        f"**Sumber informasi:** [Buka sumber]({source})"
-                    )
-
-                st.divider()
-
-        else:
-
-            st.info(
-                """
-                Maaf, informasi tersebut belum ditemukan
-                dalam basis pengetahuan chatbot.
-                """
-            )
-
-            st.write(
-                """
-                Silakan tanyakan informasi lain seputar layanan
-                akademik UIN Raden Intan Lampung atau hubungi
-                bagian akademik Fakultas Sains dan Teknologi.
-                """
-            )
-
-
-# ==========================================
-# 11. CONTOH PERTANYAAN
-# ==========================================
-
-with st.expander("Contoh pertanyaan yang dapat diajukan"):
-
-    st.write("- Bagaimana cara mengisi KRS?")
-    st.write("- Bagaimana cara melihat hasil studi?")
-    st.write("- Bagaimana prosedur pembayaran UKT?")
-    st.write("- Apa saja layanan administrasi akademik FST?")
-    st.write("- Bagaimana prosedur pengajuan cuti kuliah?")
-    st.write("- Bagaimana cara mengurus surat izin magang?")
-    st.write("- Di mana mendapatkan informasi beasiswa?")
-
-
-# ==========================================
-# 12. FOOTER
-# ==========================================
-
-st.divider()
-
-st.caption(
-    "Chatbot Akademik UIN Raden Intan Lampung | "
-    "Fakultas Sains dan Teknologi"
-)
+    # Prioritas agar kategori khusus tidak tertukar
+    priority = [
+        "PERUBAHAN_KRS",
+        "FORM_AKTIF_KEMBALI_FST",
+        "FORM_CUTI_FST",
+        "FORM_BEASISWA_FST",
+        "SURAT_BEBAS_PERPUS_PUSAT",
+        "SUR
